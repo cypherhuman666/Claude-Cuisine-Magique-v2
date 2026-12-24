@@ -46,7 +46,6 @@ jobs:
 
           test -d "$PROJECT_DIR/android"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Dossier projet détecté : $PROJECT_DIR"
 
       - name: Installer Node.js 20
         uses: actions/setup-node@v4
@@ -86,15 +85,10 @@ jobs:
           else
             npm install --no-audit --no-fund
           fi
+          [ -f scripts/build.mjs ] && node scripts/build.mjs
+          [ -f scripts/prepare-android.mjs ] && node scripts/prepare-android.mjs || true
 
-          if [ -f scripts/build.mjs ]; then
-            node scripts/build.mjs
-          fi
-          if [ -f scripts/prepare-android.mjs ]; then
-            node scripts/prepare-android.mjs || true
-          fi
-
-      - name: Écrire local.properties et corriger droits Gradle
+      - name: Patch Gradle (local.properties + garde-fou litertlm-android)
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           set -euo pipefail
@@ -102,23 +96,26 @@ jobs:
           chmod +x gradlew
           sed -i 's/\r$//' gradlew
 
-      - name: Compiler l'APK Debug (avec extraction d'erreur lisible)
+          # Si litertlm-android est déclaré en implementation dans app/build.gradle, affiche la ligne pour contrôle
+          grep -n "litertlm" app/build.gradle build.gradle 2>/dev/null || true
+
+      - name: Compiler l'APK Debug
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           set -o pipefail
           LOG_FILE="$RUNNER_TEMP/gradle-build.log"
           set +e
-          ./gradlew assembleDebug --no-daemon --no-configuration-cache --warning-mode=summary 2>&1 | tee "$LOG_FILE"
+          ./gradlew assembleDebug --no-daemon --no-configuration-cache --stacktrace 2>&1 | tee "$LOG_FILE"
           CODE=${PIPESTATUS[0]}
           set -e
 
           if [ "$CODE" -ne 0 ]; then
-            echo "===== RÉSUMÉ ERREURS GRADLE / C++ ====="
-            grep -E "FAILURE:|What went wrong:|Execution failed for task|error:|Caused by:|CMake Error" -A 8 "$LOG_FILE" | tail -n 120 || true
+            echo "===== RÉSUMÉ ERREURS ====="
+            grep -E "Dexing|litertlm|FAILURE:|Execution failed|Caused by:|error:" -A 8 "$LOG_FILE" | tail -n 120 || true
             exit "$CODE"
           fi
 
-      - name: Vérifier et uploader l'APK généré
+      - name: Uploader l'APK généré
         uses: actions/upload-artifact@v4
         with:
           name: Cuisine-Magique-debug-apk
