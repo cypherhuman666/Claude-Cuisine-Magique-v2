@@ -84,7 +84,7 @@ jobs:
           [ -f scripts/build.mjs ] && node scripts/build.mjs
           [ -f scripts/prepare-android.mjs ] && node scripts/prepare-android.mjs || true
 
-      - name: Préparer Gradle et lister l'origine de litertlm
+      - name: Neutraliser litertlm-android (major 69) et purger le cache transform
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           set -euo pipefail
@@ -92,13 +92,47 @@ jobs:
           chmod +x gradlew
           sed -i 's/\r$//' gradlew
 
-          echo "=== Fichiers jars/aars locaux ==="
-          find . -maxdepth 4 \( -name "*.jar" -o -name "*.aar" \) || true
+          # Purge uniquement le cache des transforms Gradle pour éviter un JAR Java 25 recyclé
+          rm -rf "$HOME/.gradle/caches/8.11.1/transforms" || true
 
-          echo "=== Arbre dépendances litertlm ==="
-          ./gradlew :app:dependencies --configuration debugRuntimeClasspath --no-daemon | grep -i -C 3 "litert" || true
+          python3 - <<'EOF'
+          from pathlib import Path
+          import re
 
-      - name: Compiler l'APK Debug (log brut court)
+          # 1. Supprimer/neutraliser toute référence directe à litertlm-android dans les fichiers Gradle
+          for p in Path(".").rglob("*.gradle"):
+              txt = p.read_text(encoding="utf-8")
+              orig = txt
+              txt = re.sub(
+                  r'^(\s*(?:implementation|api|compileOnly|runtimeOnly|testImplementation|androidTestImplementation)[^\n]*litertlm[^\n]*)$',
+                  r'// REMOVED_MAJOR69: \1',
+                  txt,
+                  flags=re.MULTILINE,
+              )
+              if txt != orig:
+                  p.write_text(txt, encoding="utf-8")
+                  print(f"Neutralisé litertlm dans {p}")
+
+          # 2. Ajouter un garde-fou global sur tous les sous-projets pour exclure litertlm-android
+          build_gradle = Path("build.gradle")
+          if build_gradle.exists():
+              txt = build_gradle.read_text(encoding="utf-8")
+              guard = """
+          subprojects {
+              configurations.all {
+                  exclude group: '*', module: 'litertlm-android'
+              }
+          }
+          """
+              if "module: 'litertlm-android'" not in txt:
+                  build_gradle.write_text(txt + "\n" + guard, encoding="utf-8")
+                  print("Garde-fou subprojects ajouté dans build.gradle")
+          EOF
+
+          echo "=== Vérification éventuels JAR/AAR locaux ==="
+          find . -maxdepth 4 \( -name "*litert*" -o -name "*.jar" -o -name "*.aar" \) || true
+
+      - name: Compiler l'APK Debug
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           set -o pipefail
@@ -109,8 +143,10 @@ jobs:
           set -e
 
           if [ "$CODE" -ne 0 ]; then
-            echo "===== 80 DERNIÈRES LIGNES UTILES ====="
-            grep -vE "^\s*at (org\.gradle|java\.|jdk\.|com\.sun\.|worker\.org\.gradle)" "$LOG_FILE" | tail -n 80
+            echo "===== CHAÎNE DE DÉPENDANCE (SI LITERTLM ENCORE PRÉSENT) ====="
+            ./gradlew :app:dependencies --configuration debugRuntimeClasspath --no-daemon | grep -i -B 4 -A 2 "litert" || true
+            echo "===== FIN LOG UTILE ====="
+            grep -vE "^\s*at (org\.gradle|java\.|jdk\.|com\.sun\.|worker\.org\.gradle)" "$LOG_FILE" | tail -n 60
             exit "$CODE"
           fi
 
