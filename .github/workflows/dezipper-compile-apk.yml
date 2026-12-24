@@ -31,7 +31,6 @@ jobs:
           set -euo pipefail
           ZIP_NAME="Cuisine-Magique-LiteRT-integre-2026-12-24.zip"
           test -f "$ZIP_NAME"
-
           rm -rf ./projet
           mkdir -p ./projet
           unzip -o -q "$ZIP_NAME" -d ./projet
@@ -43,7 +42,6 @@ jobs:
             test -n "$FOUND"
             PROJECT_DIR="$(dirname "$FOUND")"
           fi
-
           test -d "$PROJECT_DIR/android"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
@@ -64,10 +62,8 @@ jobs:
           set -euo pipefail
           echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
           echo "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-
           SDKMANAGER=$(find "$ANDROID_SDK_ROOT/cmdline-tools" -name "sdkmanager" -type f | head -n 1 || true)
           test -n "$SDKMANAGER"
-
           yes | "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --licenses >/dev/null || true
           "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --install \
             "platform-tools" \
@@ -88,7 +84,7 @@ jobs:
           [ -f scripts/build.mjs ] && node scripts/build.mjs
           [ -f scripts/prepare-android.mjs ] && node scripts/prepare-android.mjs || true
 
-      - name: Patch Gradle (local.properties + neutralisation litertlm major 69)
+      - name: Préparer Gradle et lister l'origine de litertlm
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           set -euo pipefail
@@ -96,61 +92,25 @@ jobs:
           chmod +x gradlew
           sed -i 's/\r$//' gradlew
 
-          echo "=== Recherche litertlm dans Gradle ==="
-          grep -rn "litertlm" . --include="*.gradle" --include="*.kts" --include="*.toml" || true
+          echo "=== Fichiers jars/aars locaux ==="
+          find . -maxdepth 4 \( -name "*.jar" -o -name "*.aar" \) || true
 
-          python3 - <<'EOF'
-          from pathlib import Path
-          import re
+          echo "=== Arbre dépendances litertlm ==="
+          ./gradlew :app:dependencies --configuration debugRuntimeClasspath --no-daemon | grep -i -C 3 "litert" || true
 
-          # 1. Exclure litertlm-android si présent dans app/build.gradle
-          app_gradle = Path("app/build.gradle")
-          if app_gradle.exists():
-              txt = app_gradle.read_text(encoding="utf-8")
-              orig = txt
-              # Commente une ligne implementation/api directe vers litertlm-android si elle existe
-              txt = re.sub(
-                  r'^(\s*(?:implementation|api|compileOnly|runtimeOnly)[^\n]*litertlm-android[^\n]*)$',
-                  r'// PATCHED_MAJOR69: \1',
-                  txt,
-                  flags=re.MULTILINE,
-              )
-              if "configurations.all" not in txt:
-                  txt += """
-          configurations.all {
-              exclude group: 'com.google.ai.edge.litert', module: 'litertlm-android'
-          }
-          """
-              if txt != orig:
-                  app_gradle.write_text(txt, encoding="utf-8")
-                  print("app/build.gradle patché")
-
-          # 2. Nettoyer un éventuel bloc r8-releases cassé ajouté précédemment dans build.gradle
-          root_gradle = Path("build.gradle")
-          if root_gradle.exists():
-              rtxt = root_gradle.read_text(encoding="utf-8")
-              rtxt = re.sub(
-                  r'buildscript\s*\{[\s\S]*?com\.android\.tools:r8:8\.10\.21[\s\S]*?\}\s*\n?',
-                  '',
-                  rtxt,
-              )
-              root_gradle.write_text(rtxt, encoding="utf-8")
-              print("build.gradle nettoyé")
-          EOF
-
-      - name: Compiler l'APK Debug
+      - name: Compiler l'APK Debug (log brut court)
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           set -o pipefail
           LOG_FILE="$RUNNER_TEMP/gradle-build.log"
           set +e
-          ./gradlew assembleDebug --no-daemon --no-configuration-cache --rerun-tasks --stacktrace 2>&1 | tee "$LOG_FILE"
+          ./gradlew assembleDebug --no-daemon --no-configuration-cache --console=plain 2>&1 | tee "$LOG_FILE"
           CODE=${PIPESTATUS[0]}
           set -e
 
           if [ "$CODE" -ne 0 ]; then
-            echo "===== RÉSUMÉ ERREURS ====="
-            grep -E "major version|Dexing|litertlm|FAILURE:|Execution failed|Caused by:|error:" -A 8 "$LOG_FILE" | tail -n 120 || true
+            echo "===== 80 DERNIÈRES LIGNES UTILES ====="
+            grep -vE "^\s*at (org\.gradle|java\.|jdk\.|com\.sun\.|worker\.org\.gradle)" "$LOG_FILE" | tail -n 80
             exit "$CODE"
           fi
 
