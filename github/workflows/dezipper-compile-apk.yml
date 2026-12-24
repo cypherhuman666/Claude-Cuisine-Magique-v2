@@ -1,0 +1,62 @@
+name: Dézipper et Compiler APK
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'Cuisine-Magique-LiteRT-integre-2026-12-24.zip'
+      - '.github/workflows/dezipper-compile-apk.yml'
+  workflow_dispatch: # Permet de lancer la compilation manuellement depuis l'onglet Actions
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Décompresser l'archive ZIP
+        run: |
+          echo "Décompression de Cuisine-Magique-LiteRT-integre-2026-12-24.zip..."
+          unzip -o -q Cuisine-Magique-LiteRT-integre-2026-12-24.zip -d ./projet
+          # Si le zip contient un sous-dossier unique, on remonte son contenu, sinon on utilise ./projet directement
+          if [ ! -f ./projet/package.json ]; then
+            SUBDIR=$(find ./projet -maxdepth 2 -name "package.json" -exec dirname {} \; | head -n 1)
+            echo "PROJECT_DIR=$SUBDIR" >> $GITHUB_ENV
+          else
+            echo "PROJECT_DIR=./projet" >> $GITHUB_ENV
+          fi
+
+      - name: Installer Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Installer Java 17 (JDK)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configurer Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Installer les dépendances Node et préparer le build
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          npm ci || npm install
+          node scripts/build.mjs
+
+      - name: Rendre gradlew exécutable et compiler l'APK Debug
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Uploader l'APK généré
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cuisine-Magique-debug-apk
+          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
