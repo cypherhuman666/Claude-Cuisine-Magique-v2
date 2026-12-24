@@ -88,7 +88,7 @@ jobs:
           [ -f scripts/build.mjs ] && node scripts/build.mjs
           [ -f scripts/prepare-android.mjs ] && node scripts/prepare-android.mjs || true
 
-      - name: Patch R8 pour supporter class file major version 69 (Java 25)
+      - name: Patch Gradle (local.properties + neutralisation litertlm major 69)
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           set -euo pipefail
@@ -96,26 +96,46 @@ jobs:
           chmod +x gradlew
           sed -i 's/\r$//' gradlew
 
-          # Remplace ou ajoute R8 récent dans settings.gradle / build.gradle pour débloquer D8/R8
+          echo "=== Recherche litertlm dans Gradle ==="
+          grep -rn "litertlm" . --include="*.gradle" --include="*.kts" --include="*.toml" || true
+
           python3 - <<'EOF'
           from pathlib import Path
-          bg = Path("build.gradle")
-          txt = bg.read_text(encoding="utf-8")
-          snippet = """
-          buildscript {
-              repositories {
-                  google()
-                  mavenCentral()
-                  maven { url = uri("https://storage.googleapis.com/r8-releases/raw") }
-              }
-              dependencies {
-                  classpath("com.android.tools:r8:8.10.21")
-              }
+          import re
+
+          # 1. Exclure litertlm-android si présent dans app/build.gradle
+          app_gradle = Path("app/build.gradle")
+          if app_gradle.exists():
+              txt = app_gradle.read_text(encoding="utf-8")
+              orig = txt
+              # Commente une ligne implementation/api directe vers litertlm-android si elle existe
+              txt = re.sub(
+                  r'^(\s*(?:implementation|api|compileOnly|runtimeOnly)[^\n]*litertlm-android[^\n]*)$',
+                  r'// PATCHED_MAJOR69: \1',
+                  txt,
+                  flags=re.MULTILINE,
+              )
+              if "configurations.all" not in txt:
+                  txt += """
+          configurations.all {
+              exclude group: 'com.google.ai.edge.litert', module: 'litertlm-android'
           }
           """
-          if "com.android.tools:r8" not in txt:
-              bg.write_text(snippet + "\n" + txt, encoding="utf-8")
-              print("Patch R8 8.10.21 ajouté dans build.gradle")
+              if txt != orig:
+                  app_gradle.write_text(txt, encoding="utf-8")
+                  print("app/build.gradle patché")
+
+          # 2. Nettoyer un éventuel bloc r8-releases cassé ajouté précédemment dans build.gradle
+          root_gradle = Path("build.gradle")
+          if root_gradle.exists():
+              rtxt = root_gradle.read_text(encoding="utf-8")
+              rtxt = re.sub(
+                  r'buildscript\s*\{[\s\S]*?com\.android\.tools:r8:8\.10\.21[\s\S]*?\}\s*\n?',
+                  '',
+                  rtxt,
+              )
+              root_gradle.write_text(rtxt, encoding="utf-8")
+              print("build.gradle nettoyé")
           EOF
 
       - name: Compiler l'APK Debug
@@ -124,7 +144,7 @@ jobs:
           set -o pipefail
           LOG_FILE="$RUNNER_TEMP/gradle-build.log"
           set +e
-          ./gradlew assembleDebug --no-daemon --no-configuration-cache --stacktrace 2>&1 | tee "$LOG_FILE"
+          ./gradlew assembleDebug --no-daemon --no-configuration-cache --rerun-tasks --stacktrace 2>&1 | tee "$LOG_FILE"
           CODE=${PIPESTATUS[0]}
           set -e
 
@@ -141,5 +161,3 @@ jobs:
           path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
-
-  
