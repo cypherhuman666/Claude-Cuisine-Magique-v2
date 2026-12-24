@@ -8,51 +8,64 @@ on:
       - '.github/workflows/dezipper-compile-apk.yml'
   workflow_dispatch:
 
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    env:
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"
 
     steps:
       - name: Récupérer le dépôt
         uses: actions/checkout@v4
 
-      - name: Décompresser l'archive ZIP
+      - name: Décompresser et normaliser le projet
         run: |
-          echo "Décompression de Cuisine-Magique-LiteRT-integre-2026-12-24.zip..."
+          set -euo pipefail
+          ZIP_NAME="Cuisine-Magique-LiteRT-integre-2026-12-24.zip"
+          test -f "$ZIP_NAME"
+
           rm -rf ./projet
           mkdir -p ./projet
-          unzip -o -q Cuisine-Magique-LiteRT-integre-2026-12-24.zip -d ./projet
+          unzip -o -q "$ZIP_NAME" -d ./projet
 
           if [ -f ./projet/package.json ]; then
-            PROJECT_DIR="./projet"
+            PROJECT_DIR="$PWD/projet"
           else
-            PROJECT_DIR=$(find ./projet -maxdepth 2 -name "package.json" -exec dirname {} \; | head -n 1)
+            FOUND=$(find ./projet -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" | head -n 1 || true)
+            test -n "$FOUND"
+            PROJECT_DIR="$(dirname "$FOUND")"
           fi
 
-          test -n "$PROJECT_DIR"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
+          test -d "$PROJECT_DIR/android"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Dossier projet détecté : $PROJECT_DIR"
 
-      - name: Installer Node.js
+      - name: Installer Node.js 20
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      - name: Installer Java 17 (JDK)
+      - name: Installer Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Configurer Android SDK & NDK
-        env:
-          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-          ANDROID_HOME: /usr/local/lib/android/sdk
+      - name: Préparer SDK Android, NDK et CMake
         run: |
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
-          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
-          echo "$ANDROID_SDK_ROOT/platform-tools" >> $GITHUB_PATH
+          set -euo pipefail
+          echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
 
-          SDKMANAGER=$(find "$ANDROID_SDK_ROOT/cmdline-tools" -name "sdkmanager" -type f | head -n 1)
+          SDKMANAGER=$(find "$ANDROID_SDK_ROOT/cmdline-tools" -name "sdkmanager" -type f | head -n 1 || true)
           test -n "$SDKMANAGER"
 
           yes | "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --licenses >/dev/null || true
@@ -63,25 +76,51 @@ jobs:
             "cmake;3.22.1" \
             "ndk;27.0.12077973"
 
-      - name: Installer les dépendances Node et préparer le build
+      - name: Build web & préparation Android
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
+          set -euo pipefail
           if [ -f package-lock.json ]; then
-            npm ci
+            npm ci --no-audit --no-fund
           else
-            npm install
+            npm install --no-audit --no-fund
           fi
-          node scripts/build.mjs
 
-      - name: Rendre gradlew exécutable et compiler l'APK Debug
+          if [ -f scripts/build.mjs ]; then
+            node scripts/build.mjs
+          fi
+          if [ -f scripts/prepare-android.mjs ]; then
+            node scripts/prepare-android.mjs || true
+          fi
+
+      - name: Écrire local.properties et corriger droits Gradle
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
+          set -euo pipefail
+          printf "sdk.dir=%s\n" "$ANDROID_SDK_ROOT" > local.properties
           chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace
+          sed -i 's/\r$//' gradlew
 
-      - name: Uploader l'APK généré
+      - name: Compiler l'APK Debug (avec extraction d'erreur lisible)
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        run: |
+          set -o pipefail
+          LOG_FILE="$RUNNER_TEMP/gradle-build.log"
+          set +e
+          ./gradlew assembleDebug --no-daemon --no-configuration-cache --warning-mode=summary 2>&1 | tee "$LOG_FILE"
+          CODE=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$CODE" -ne 0 ]; then
+            echo "===== RÉSUMÉ ERREURS GRADLE / C++ ====="
+            grep -E "FAILURE:|What went wrong:|Execution failed for task|error:|Caused by:|CMake Error" -A 8 "$LOG_FILE" | tail -n 120 || true
+            exit "$CODE"
+          fi
+
+      - name: Vérifier et uploader l'APK généré
         uses: actions/upload-artifact@v4
         with:
           name: Cuisine-Magique-debug-apk
           path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
           retention-days: 14
