@@ -88,7 +88,7 @@ jobs:
           [ -f scripts/build.mjs ] && node scripts/build.mjs
           [ -f scripts/prepare-android.mjs ] && node scripts/prepare-android.mjs || true
 
-      - name: Patch Gradle (local.properties + garde-fou litertlm-android)
+      - name: Patch R8 pour supporter class file major version 69 (Java 25)
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           set -euo pipefail
@@ -96,8 +96,27 @@ jobs:
           chmod +x gradlew
           sed -i 's/\r$//' gradlew
 
-          # Si litertlm-android est déclaré en implementation dans app/build.gradle, affiche la ligne pour contrôle
-          grep -n "litertlm" app/build.gradle build.gradle 2>/dev/null || true
+          # Remplace ou ajoute R8 récent dans settings.gradle / build.gradle pour débloquer D8/R8
+          python3 - <<'EOF'
+          from pathlib import Path
+          bg = Path("build.gradle")
+          txt = bg.read_text(encoding="utf-8")
+          snippet = """
+          buildscript {
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url = uri("https://storage.googleapis.com/r8-releases/raw") }
+              }
+              dependencies {
+                  classpath("com.android.tools:r8:8.10.21")
+              }
+          }
+          """
+          if "com.android.tools:r8" not in txt:
+              bg.write_text(snippet + "\n" + txt, encoding="utf-8")
+              print("Patch R8 8.10.21 ajouté dans build.gradle")
+          EOF
 
       - name: Compiler l'APK Debug
         working-directory: ${{ env.PROJECT_DIR }}/android
@@ -111,7 +130,7 @@ jobs:
 
           if [ "$CODE" -ne 0 ]; then
             echo "===== RÉSUMÉ ERREURS ====="
-            grep -E "Dexing|litertlm|FAILURE:|Execution failed|Caused by:|error:" -A 8 "$LOG_FILE" | tail -n 120 || true
+            grep -E "major version|Dexing|litertlm|FAILURE:|Execution failed|Caused by:|error:" -A 8 "$LOG_FILE" | tail -n 120 || true
             exit "$CODE"
           fi
 
@@ -122,3 +141,5 @@ jobs:
           path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
+
+  
