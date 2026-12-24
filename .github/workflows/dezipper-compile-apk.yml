@@ -92,14 +92,12 @@ jobs:
           chmod +x gradlew
           sed -i 's/\r$//' gradlew
 
-          # Purge uniquement le cache des transforms Gradle pour éviter un JAR Java 25 recyclé
           rm -rf "$HOME/.gradle/caches/8.11.1/transforms" || true
 
           python3 - <<'EOF'
           from pathlib import Path
           import re
 
-          # 1. Supprimer/neutraliser toute référence directe à litertlm-android dans les fichiers Gradle
           for p in Path(".").rglob("*.gradle"):
               txt = p.read_text(encoding="utf-8")
               orig = txt
@@ -113,7 +111,6 @@ jobs:
                   p.write_text(txt, encoding="utf-8")
                   print(f"Neutralisé litertlm dans {p}")
 
-          # 2. Ajouter un garde-fou global sur tous les sous-projets pour exclure litertlm-android
           build_gradle = Path("build.gradle")
           if build_gradle.exists():
               txt = build_gradle.read_text(encoding="utf-8")
@@ -129,25 +126,45 @@ jobs:
                   print("Garde-fou subprojects ajouté dans build.gradle")
           EOF
 
-          echo "=== Vérification éventuels JAR/AAR locaux ==="
-          find . -maxdepth 4 \( -name "*litert*" -o -name "*.jar" -o -name "*.aar" \) || true
-
-      - name: Compiler l'APK Debug
+      - name: Compiler l'APK Debug (avec fallback Kotlin si litertlm exclu)
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           set -o pipefail
           LOG_FILE="$RUNNER_TEMP/gradle-build.log"
-          set +e
-          ./gradlew assembleDebug --no-daemon --no-configuration-cache --console=plain 2>&1 | tee "$LOG_FILE"
-          CODE=${PIPESTATUS[0]}
-          set -e
 
-          if [ "$CODE" -ne 0 ]; then
-            echo "===== CHAÎNE DE DÉPENDANCE (SI LITERTLM ENCORE PRÉSENT) ====="
-            ./gradlew :app:dependencies --configuration debugRuntimeClasspath --no-daemon | grep -i -B 4 -A 2 "litert" || true
-            echo "===== FIN LOG UTILE ====="
-            grep -vE "^\s*at (org\.gradle|java\.|jdk\.|com\.sun\.|worker\.org\.gradle)" "$LOG_FILE" | tail -n 60
-            exit "$CODE"
+          run_build() {
+            set +e
+            ./gradlew assembleDebug --no-daemon --no-configuration-cache --console=plain 2>&1 | tee "$LOG_FILE"
+            CODE=${PIPESTATUS[0]}
+            set -e
+            return "$CODE"
+          }
+
+          if ! run_build; then
+            echo "=== ERREURS AVANT FALLBACK ==="
+            grep -E "(^e: |error: |Unresolved reference)" "$LOG_FILE" | head -n 40 || true
+
+            python3 - <<'EOF'
+          from pathlib import Path
+          import re
+          src_root = Path("app/src/main/java")
+          if src_root.exists():
+              for f in src_root.rglob("*"):
+                  if f.suffix in {".kt", ".java"}:
+                      txt = f.read_text(encoding="utf-8")
+                      orig = txt
+                      txt = re.sub(r'^.*litertlm.*$', r'// REMOVED_LITERTLM_IMPORT', txt, flags=re.MULTILINE)
+                      if txt != orig:
+                          f.write_text(txt, encoding="utf-8")
+                          print(f"Nettoyé {f}")
+          EOF
+
+            echo "=== RELANCE BUILD APRÈS NETTOYAGE SOURCES ==="
+            if ! run_build; then
+              echo "=== DERNIÈRES ERREURS ==="
+              grep -E "(^e: |error: |FAILURE:|Execution failed)" "$LOG_FILE" | tail -n 40 || true
+              exit 1
+            fi
           fi
 
       - name: Uploader l'APK généré
