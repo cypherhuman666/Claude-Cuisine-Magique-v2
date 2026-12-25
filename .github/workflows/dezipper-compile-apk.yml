@@ -1,4 +1,4 @@
-name: Dézipper et Compiler APK
+name: Dézipper et Compiler APK (Gradle LiteRT réparé)
 
 on:
   push:
@@ -82,9 +82,9 @@ jobs:
             npm install --no-audit --no-fund
           fi
           [ -f scripts/build.mjs ] && node scripts/build.mjs
-          [ -f scripts/prepare-android.mjs ] && node scripts/prepare-android.mjs || true
+          [ -f scripts/prepare-android.mjs ] && node scripts/prepare-android.mjs
 
-      - name: Neutraliser litertlm-android et remplacer LiteRtPlugin.kt par un stub valide
+      - name: Réparer proprement Gradle (sans stub LiteRtPlugin)
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           set -euo pipefail
@@ -92,90 +92,53 @@ jobs:
           chmod +x gradlew
           sed -i 's/\r$//' gradlew
 
-          rm -rf "$HOME/.gradle/caches/8.11.1/transforms" || true
+          rm -rf "$HOME/.gradle/caches/8.11.1/transforms" app/.cxx app/build
 
           python3 - <<'EOF'
           from pathlib import Path
-          import re
 
-          for p in Path(".").rglob("*.gradle"):
-              txt = p.read_text(encoding="utf-8")
-              orig = txt
-              txt = re.sub(
-                  r'^(\s*(?:implementation|api|compileOnly|runtimeOnly|testImplementation|androidTestImplementation)[^\n]*litertlm[^\n]*)$',
-                  r'// REMOVED_MAJOR69: \1',
-                  txt,
-                  flags=re.MULTILINE,
-              )
-              if txt != orig:
-                  p.write_text(txt, encoding="utf-8")
+          gradle_props = Path("gradle.properties")
+          props = gradle_props.read_text(encoding="utf-8") if gradle_props.exists() else ""
+          additions = [
+              "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g",
+              "android.useAndroidX=true",
+              "android.nonTransitiveRClass=true",
+          ]
+          for line in additions:
+              key = line.split("=")[0]
+              if key not in props:
+                  props += ("\n" if props and not props.endswith("\n") else "") + line + "\n"
+          gradle_props.write_text(props, encoding="utf-8")
 
-          build_gradle = Path("build.gradle")
-          if build_gradle.exists():
-              txt = build_gradle.read_text(encoding="utf-8")
-              guard = """
-          subprojects {
-              configurations.all {
-                  exclude group: '*', module: 'litertlm-android'
-              }
-          }
-          """
-              if "module: 'litertlm-android'" not in txt:
-                  build_gradle.write_text(txt + "\n" + guard, encoding="utf-8")
-
-          plugin_kt = Path("app/src/main/java/fr/cuisinemagique/app/nativeai/LiteRtPlugin.kt")
-          if plugin_kt.exists():
-              plugin_kt.write_text("""package fr.cuisinemagique.app.nativeai
-
-          import com.getcapacitor.JSObject
-          import com.getcapacitor.Plugin
-          import com.getcapacitor.PluginCall
-          import com.getcapacitor.PluginMethod
-          import com.getcapacitor.annotation.CapacitorPlugin
-
-          @CapacitorPlugin(name = "LiteRt")
-          class LiteRtPlugin : Plugin() {
-
-              @PluginMethod
-              fun isAvailable(call: PluginCall) {
-                  val ret = JSObject()
-                  ret.put("available", false)
-                  ret.put("reason", "litertlm-android disabled (Java 25 major version 69)")
-                  call.resolve(ret)
-              }
-
-              @PluginMethod
-              fun loadModel(call: PluginCall) {
-                  call.reject("LiteRT désactivé dans ce build (incompatibilité bytecode litertlm-android)")
-              }
-
-              @PluginMethod
-              fun generate(call: PluginCall) {
-                  call.reject("LiteRT désactivé dans ce build (incompatibilité bytecode litertlm-android)")
-              }
-
-              @PluginMethod
-              fun unloadModel(call: PluginCall) {
-                  call.resolve()
-              }
-          }
-          """, encoding="utf-8")
-              print("LiteRtPlugin.kt remplacé par un stub compilable")
+          app_gradle = Path("app/build.gradle")
+          if app_gradle.exists():
+              txt = app_gradle.read_text(encoding="utf-8")
+              if "compileOptions {" not in txt and "android {" in txt:
+                  txt = txt.replace(
+                      "android {",
+                      """android {
+                          compileOptions {
+                              sourceCompatibility JavaVersion.VERSION_17
+                              targetCompatibility JavaVersion.VERSION_17
+                          }""",
+                      1,
+                  )
+                  app_gradle.write_text(txt, encoding="utf-8")
           EOF
 
-      - name: Compiler l'APK Debug
+      - name: Compiler l'APK Debug avec diagnostic Gradle
         working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           set -o pipefail
           LOG_FILE="$RUNNER_TEMP/gradle-build.log"
           set +e
-          ./gradlew assembleDebug --no-daemon --no-configuration-cache --console=plain 2>&1 | tee "$LOG_FILE"
+          ./gradlew assembleDebug --refresh-dependencies --no-daemon --no-configuration-cache --console=plain --stacktrace 2>&1 | tee "$LOG_FILE"
           CODE=${PIPESTATUS[0]}
           set -e
 
           if [ "$CODE" -ne 0 ]; then
-            echo "===== ERREURS KOTLIN / GRADLE ====="
-            grep -E "(^e: |error: |FAILURE:|Execution failed|Caused by:)" -A 3 "$LOG_FILE" | tail -n 80 || true
+            echo "===== RÉSUMÉ ERREURS GRADLE ====="
+            grep -E "(Could not find|Could not resolve|major version|Execution failed|FAILURE:|Caused by:|litert)" -A 2 "$LOG_FILE" | tail -n 80 || true
             exit "$CODE"
           fi
 
