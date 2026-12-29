@@ -1,151 +1,97 @@
-name: Dézipper et Compiler APK (Gradle LiteRT réparé)
+name: Dezipper et compiler APK
 
 on:
-  push:
-    branches: [ main, master ]
-    paths:
-      - 'Cuisine-Magique-LiteRT-integre-2026-12-24.zip'
-      - '.github/workflows/dezipper-compile-apk.yml'
   workflow_dispatch:
 
-concurrency:
-  group: build-apk-${{ github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
+
+env:
+  JAVA_TOOL_OPTIONS: -Xmx2g -XX:MaxMetaspaceSize=512m
+  CMAKE_BUILD_PARALLEL_LEVEL: 2
 
 jobs:
-  build-apk:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
-
-    env:
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"
-
     steps:
-      - name: Récupérer le dépôt
+      - name: Recuperer le depot
         uses: actions/checkout@v4
 
-      - name: Décompresser et normaliser le projet
+      - name: Dezipper l archive
+        id: extract
+        shell: bash
         run: |
           set -euo pipefail
-          ZIP_NAME="Cuisine-Magique-LiteRT-integre-2026-12-24.zip"
-          test -f "$ZIP_NAME"
-          rm -rf ./projet
-          mkdir -p ./projet
-          unzip -o -q "$ZIP_NAME" -d ./projet
-
-          if [ -f ./projet/package.json ]; then
-            PROJECT_DIR="$PWD/projet"
-          else
-            FOUND=$(find ./projet -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" | head -n 1 || true)
-            test -n "$FOUND"
-            PROJECT_DIR="$(dirname "$FOUND")"
+          mkdir -p work
+          mapfile -t ZIP_FILES < <(find . -maxdepth 2 -type f -iname '*.zip' ! -path './work/*' | sort)
+          if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
+            echo "ERREUR : un seul ZIP doit etre present a la racine du depot."
+            printf 'Archives trouvees : %s\n' "${ZIP_FILES[@]:-aucune}"
+            exit 1
           fi
-          test -d "$PROJECT_DIR/android"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          ZIP_FILE="${ZIP_FILES[0]}"
+          echo "Archive trouvee : $ZIP_FILE"
+          unzip -q "$ZIP_FILE" -d work
+          PKG_FILE="$(find work -maxdepth 4 -name package.json -type f | head -n 1)"
+          if [ -z "$PKG_FILE" ]; then
+            echo "ERREUR : package.json introuvable dans l'archive."
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$PKG_FILE")"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Projet extrait : $PROJECT_DIR"
+          test -f "$PROJECT_DIR/android/gradlew"
+          test -f "$PROJECT_DIR/native/llama.cpp/CMakeLists.txt"
 
-      - name: Installer Node.js 20
+      - name: Installer Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ${{ steps.extract.outputs.project_dir }}/package-lock.json
 
-      - name: Installer Java 21 (Temurin)
+      - name: Installer Java 21
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '21'
-          check-latest: true
 
-      - name: Préparer SDK Android, NDK et CMake
+      - name: Installer SDK Android, NDK et CMake
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1
+
+      - name: Installer, tester et construire les ressources web
+        working-directory: ${{ steps.extract.outputs.project_dir }}
         run: |
           set -euo pipefail
-          echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          echo "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          SDKMANAGER=$(find "$ANDROID_SDK_ROOT/cmdline-tools" -name "sdkmanager" -type f | head -n 1 || true)
-          test -n "$SDKMANAGER"
-          yes | "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --licenses >/dev/null || true
-          "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0" \
-            "cmake;3.22.1" \
-            "ndk;27.0.12077973"
+          npm ci --no-audit --no-fund
+          npm run vendor
+          npm test
+          npm run build
+          node scripts/prepare-android.mjs android
+          npx cap sync android
 
-      - name: Build web & préparation Android
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: Compiler l APK Android
+        working-directory: ${{ steps.extract.outputs.project_dir }}/android
         run: |
           set -euo pipefail
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
-          else
-            npm install --no-audit --no-fund
-          fi
-          [ -f scripts/build.mjs ] && node scripts/build.mjs
-          [ -f scripts/prepare-android.mjs ] && node scripts/prepare-android.mjs
-
-      - name: Réparer proprement Gradle (sans stub LiteRtPlugin)
-        working-directory: ${{ env.PROJECT_DIR }}/android
-        run: |
-          set -euo pipefail
-          printf "sdk.dir=%s\n" "$ANDROID_SDK_ROOT" > local.properties
           chmod +x gradlew
-          sed -i 's/\r$//' gradlew
-
-          rm -rf "$HOME/.gradle/caches/8.11.1/transforms" app/.cxx app/build
-
-          python3 - <<'EOF'
-          from pathlib import Path
-
-          gradle_props = Path("gradle.properties")
-          props = gradle_props.read_text(encoding="utf-8") if gradle_props.exists() else ""
-          additions = [
-              "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g",
-              "android.useAndroidX=true",
-              "android.nonTransitiveRClass=true",
-          ]
-          for line in additions:
-              key = line.split("=")[0]
-              if key not in props:
-                  props += ("\n" if props and not props.endswith("\n") else "") + line + "\n"
-          gradle_props.write_text(props, encoding="utf-8")
-
-          app_gradle = Path("app/build.gradle")
-          if app_gradle.exists():
-              txt = app_gradle.read_text(encoding="utf-8")
-              if "compileOptions {" not in txt and "android {" in txt:
-                  txt = txt.replace(
-                      "android {",
-                      """android {
-                          compileOptions {
-                              sourceCompatibility JavaVersion.VERSION_17
-                              targetCompatibility JavaVersion.VERSION_17
-                          }""",
-                      1,
-                  )
-                  app_gradle.write_text(txt, encoding="utf-8")
-          EOF
-
-      - name: Compiler l'APK Debug avec diagnostic Gradle
-        working-directory: ${{ env.PROJECT_DIR }}/android
-        run: |
-          set -o pipefail
           LOG_FILE="$RUNNER_TEMP/gradle-build.log"
           set +e
-          ./gradlew assembleDebug --refresh-dependencies --no-daemon --no-configuration-cache --console=plain --stacktrace 2>&1 | tee "$LOG_FILE"
+          ./gradlew assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee "$LOG_FILE"
           CODE=${PIPESTATUS[0]}
           set -e
-
           if [ "$CODE" -ne 0 ]; then
-            echo "===== RÉSUMÉ ERREURS GRADLE ====="
-            grep -E "(Could not find|Could not resolve|major version|Execution failed|FAILURE:|Caused by:|litert)" -A 2 "$LOG_FILE" | tail -n 80 || true
+            echo "===== RESUME DES ERREURS GRADLE ====="
+            grep -E "(Could not find|Could not resolve|major version|Execution failed|FAILURE:|error:|e: |Caused by:|litert)" -A 2 "$LOG_FILE" | tail -n 80 || true
             exit "$CODE"
           fi
 
-      - name: Uploader l'APK généré
+      - name: Publier l APK
         uses: actions/upload-artifact@v4
         with:
-          name: Cuisine-Magique-debug-apk
-          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/*.apk
+          name: cuisine-magique-debug-apk
+          path: ${{ steps.extract.outputs.project_dir }}/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
